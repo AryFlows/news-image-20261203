@@ -1,131 +1,75 @@
-// Frost Front Page — entry runner (Node stdlib only).
-//
-// Copies the pre-rendered entry image that sits beside this file into the
-// output directory (MAKEFUN_OUTPUT_DIR, default /output), then validates
-// it against the competition gates: recognised PNG/JPEG structure with
-// dimensions at most 1024x1024 and file size at most 1 MiB. The copy
-// happens either way; gate failures are reported on stderr and the
-// process still exits 0 so the grader can judge the artifact itself.
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { join, dirname } from "node:path";
+// Frost Front Page v2 — entrypoint.
+// Copies the pre-rendered entry.png (drawn at build time by render.py)
+// into the output directory and validates it before writing.
+// Node standard library only; no network.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-
-const MAX_BYTES = 1048576;
-const MAX_DIM = 1024;
 
 const here = dirname(fileURLToPath(import.meta.url));
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const dstPath = join(outDir, "entry.png");
+const MAX_BYTES = 1024 * 1024;
+const MAX_DIM = 1024;
 
-// Prefer entry.png; fall back to entry.jpg (JPEG bytes are accepted in the
-// entry.png slot by the gate) so a re-render in either format still ships.
-const srcPath = existsSync(join(here, "entry.png"))
-  ? join(here, "entry.png")
-  : join(here, "entry.jpg");
+function readU32(buf: Buffer, off: number): number {
+  return buf.readUInt32BE(off);
+}
 
-function crc32(buf) {
-  let table = crc32.table;
-  if (!table) {
-    table = crc32.table = new Int32Array(256);
-    for (let n = 0; n < 256; n++) {
-      let c = n;
-      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-      table[n] = c;
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer, start: number, end: number): number {
+  let c = 0xffffffff;
+  for (let i = start; i < end; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function checkPng(buf: Buffer): void {
+  const magic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (buf.length < 33) throw new Error("entry.png too short to be a PNG");
+  for (let i = 0; i < magic.length; i++) {
+    if (buf[i] !== magic[i]) throw new Error("entry.png lacks the PNG signature");
+  }
+  const ihdrLen = readU32(buf, 8);
+  const ihdrType = buf.toString("ascii", 12, 16);
+  if (ihdrType !== "IHDR" || ihdrLen !== 13) throw new Error("entry.png first chunk is not IHDR");
+  const width = readU32(buf, 16);
+  const height = readU32(buf, 20);
+  if (width === 0 || height === 0 || width > MAX_DIM || height > MAX_DIM) {
+    throw new Error(`entry.png dimensions ${width}x${height} exceed ${MAX_DIM}x${MAX_DIM}`);
+  }
+  if (buf.length > MAX_BYTES) throw new Error(`entry.png is ${buf.length} bytes, over the 1 MiB cap`);
+  // IHDR CRC covers chunk type + data (bytes 12..29); stored CRC follows.
+  if (crc32(buf, 12, 29) !== readU32(buf, 29)) throw new Error("entry.png IHDR checksum mismatch");
+  // Walk the chunks: each must fit, and the file must end with IEND.
+  let off = 8;
+  let sawIend = false;
+  while (off + 8 <= buf.length) {
+    const len = readU32(buf, off);
+    const type = buf.toString("ascii", off + 4, off + 8);
+    if (off + 12 + len > buf.length) throw new Error(`entry.png chunk ${type} overruns the file`);
+    if (crc32(buf, off + 4, off + 8 + len) !== readU32(buf, off + 8 + len)) {
+      throw new Error(`entry.png chunk ${type} checksum mismatch`);
+    }
+    off += 12 + len;
+    if (type === "IEND") {
+      sawIend = true;
+      break;
     }
   }
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    crc = table[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
+  if (!sawIend || off !== buf.length) throw new Error("entry.png does not end with a complete IEND chunk");
 }
 
-function pngInfo(buf) {
-  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  if (buf.length < 33) return null;
-  for (let i = 0; i < sig.length; i++) {
-    if (buf[i] !== sig[i]) return null;
-  }
-  // First chunk must be IHDR: length(4) + "IHDR"(4) + 13 data + CRC(4).
-  if (buf.readUInt32BE(8) !== 13) return null;
-  if (buf.toString("ascii", 12, 16) !== "IHDR") return null;
-  const storedCrc = buf.readUInt32BE(29);
-  const actualCrc = crc32(buf.subarray(12, 29));
-  return {
-    format: "PNG",
-    width: buf.readUInt32BE(16),
-    height: buf.readUInt32BE(20),
-    crcOk: storedCrc === actualCrc,
-  };
-}
-
-function jpegInfo(buf) {
-  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
-  let off = 2;
-  while (off + 4 <= buf.length) {
-    if (buf[off] !== 0xff) return null;
-    const marker = buf[off + 1];
-    // Standalone markers (SOI/EOI/RSTn/TEM) carry no length field.
-    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
-      off += 2;
-      continue;
-    }
-    const segLen = buf.readUInt16BE(off + 2);
-    if (segLen < 2 || off + 2 + segLen > buf.length) return null;
-    // SOF0/SOF1/SOF2 carry precision(1) + height(2) + width(2).
-    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-      return {
-        format: "JPEG",
-        width: buf.readUInt16BE(off + 7),
-        height: buf.readUInt16BE(off + 5),
-        crcOk: true,
-      };
-    }
-    if (marker === 0xda) break; // SOS: scan data begins, no SOF found
-    off += 2 + segLen;
-  }
-  return null;
-}
-
-function imageInfo(buf) {
-  return pngInfo(buf) || jpegInfo(buf);
-}
-
-let data;
-try {
-  data = readFileSync(srcPath);
-} catch (err) {
-  console.error(`entry image not readable beside main.ts: ${err.message}`);
-  process.exit(1);
-}
-
+const png = readFileSync(join(here, "entry.png"));
+checkPng(png);
+// The grader mounts /output: create it if needed, never remove it.
 mkdirSync(outDir, { recursive: true });
-writeFileSync(dstPath, data);
-console.log(`wrote ${dstPath} (${data.length} bytes)`);
-
-// Read back what landed on disk and confirm it matches the source bytes.
-const written = readFileSync(dstPath);
-if (!written.equals(data)) {
-  console.error("refusal: written entry.png differs from the source image bytes");
-}
-
-if (data.length > MAX_BYTES) {
-  console.error(
-    `refusal: entry image is ${data.length} bytes, over the ${MAX_BYTES}-byte limit`
-  );
-}
-
-const info = imageInfo(data);
-if (!info) {
-  console.error("refusal: entry image is neither a valid PNG nor a valid JPEG");
-} else {
-  console.log(`format: ${info.format}, dimensions: ${info.width}x${info.height}`);
-  if (!info.crcOk) {
-    console.error("refusal: PNG IHDR CRC mismatch — file is corrupt");
-  }
-  if (info.width > MAX_DIM || info.height > MAX_DIM) {
-    console.error(
-      `refusal: dimensions ${info.width}x${info.height} exceed ${MAX_DIM}x${MAX_DIM}`
-    );
-  }
-}
+writeFileSync(join(outDir, "entry.png"), png);
+console.log(`entry.png written: ${png.length} bytes`);
